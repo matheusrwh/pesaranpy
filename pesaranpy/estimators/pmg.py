@@ -31,16 +31,57 @@ def _annihilator_projection(W: np.ndarray, v: np.ndarray) -> np.ndarray:
     return v - Q @ (Q.T @ v)
 
 
+def _profile_nll(theta_s, pre_s):
+    """Concentrated negative log-likelihood (constants dropped) and its
+    gradient at the scaled long-run vector. By the envelope theorem, the
+    gradient treats phi_i and sigma_i^2 at their concentrated values."""
+    total = 0.0
+    grad = np.zeros_like(theta_s)
+    for p in pre_s:
+        H_xi = p["H_ylag"] - p["H_Xs"] @ theta_s
+        den = H_xi @ H_xi
+        if den < 1e-300:
+            return np.inf, grad
+        phi_i = (H_xi @ p["H_dy"]) / den
+        e = p["H_dy"] - phi_i * H_xi
+        ss = max(e @ e, 1e-300)
+        total += 0.5 * p["T_i"] * np.log(ss / p["T_i"])
+        grad += (p["T_i"] / ss) * phi_i * (p["H_Xs"].T @ e)
+    return total, grad
+
+
 def estimate_pmg(
         design: dict,
-        max_iter: int = 100,
+        max_iter: int = 1000,
         tol: float = 1e-6,
-        initial_theta: np.ndarray | None = None) -> PooledMeanGroup:
+        initial_theta: np.ndarray | None = None,
+        n_starts: int = 50,
+        seed: int = 0) -> PooledMeanGroup:
+    """PMG estimator (Pesaran, Shin & Smith, 1999) by maximum likelihood.
+
+    The concentrated likelihood of the PMG model is often multimodal, and
+    starting from the MG estimate can lead to spurious optima (for example,
+    speeds of adjustment close to zero with explosive long-run coefficients).
+    The long-run vector is therefore estimated by maximising the concentrated
+    log-likelihood with BFGS from several starting points (MG estimate, zero,
+    ``initial_theta`` if given, and ``n_starts`` random draws with a fixed
+    ``seed``), with the long-run regressors rescaled to unit standard
+    deviation. The solution with the highest likelihood is retained.
+    Standard errors of the long-run coefficients come from the inverse of
+    A = sum_i (phi_i^2 / s_i^2) X_i' M_Wi X_i (Pesaran, Shin and Smith,
+    1999), where s_i^2 is the residual variance corrected for the
+    unit-specific regressors; this matches the output of Stata's xtpmg.
+    """
+    from scipy.optimize import minimize
 
     by_unit = design['by_unit']
     units = list(by_unit.keys())
     k_long = len(design["long_run_names"])
     N = len(units)
+
+    X_all = np.vstack([by_unit[u]["X_long"] for u in units])
+    scale = X_all.std(axis=0)
+    scale[scale == 0] = 1.0
 
     pre = {}
     for u in units:
@@ -54,69 +95,62 @@ def estimate_pmg(
             "T_i": T_i, "W_i": W_i,
             "dy": d["dy"], "y_lag": d["y_lag"], "X": d["X_long"],
             "H_dy": H_dy, "H_ylag": H_ylag, "H_X": H_X,
+            "H_Xs": H_X / scale,
         }
+    pre_s = [pre[u] for u in units]
 
-    if initial_theta is None:
-        try:
-            from pesaranpy.estimators.mg import estimate_mean_group
-            mg = estimate_mean_group(design)
-            theta = mg.long_run_coef.copy()
-        except RuntimeError as exc:
-            warnings.warn(
-                f"MG initialization failed ({exc}). Using zero initialization for PMG.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            theta = np.zeros(k_long)
-    else:
-        theta = np.asarray(initial_theta, dtype=float).ravel()
-        if theta.shape != (k_long,):
+    # Starting values (in the original units)
+    starts = []
+    if initial_theta is not None:
+        theta0 = np.asarray(initial_theta, dtype=float).ravel()
+        if theta0.shape != (k_long,):
             raise ValueError(
-                f"initial_theta must have shape ({k_long},), got {theta.shape}"
+                f"initial_theta must have shape ({k_long},), got {theta0.shape}"
             )
+        starts.append(theta0)
+    try:
+        from pesaranpy.estimators.mg import estimate_mean_group
+        starts.append(estimate_mean_group(design).long_run_coef.copy())
+    except RuntimeError as exc:
+        warnings.warn(f"MG initialization failed ({exc}).", RuntimeWarning, stacklevel=2)
+    starts.append(np.zeros(k_long))
+    rng = np.random.default_rng(seed)
+    starts_s = [t * scale for t in starts]
+    starts_s += [rng.normal(0.0, 0.03, k_long) for _ in range(n_starts)]
 
-    converged = False
-    for it in range(max_iter):
-        theta_old = theta.copy()
+    f = lambda ts: _profile_nll(ts, pre_s)
+    best = None
+    n_iterations = 0
+    for t0 in starts_s:
+        if not np.isfinite(f(t0)[0]):
+            continue
+        res = minimize(f, t0, jac=True, method="BFGS",
+                       options={"gtol": tol, "maxiter": max_iter})
+        n_iterations += res.nit
+        if best is None or res.fun < best.fun - 1e-10:
+            best = res
+    if best is None:
+        raise RuntimeError("PMG likelihood could not be evaluated at any starting value.")
 
-        phi = {}
-        sigma2 = {}
-        for u in units:
-            p = pre[u]
-            xi = p["y_lag"] - p["X"] @ theta
-            H_xi = p["H_ylag"] - p["H_X"] @ theta
-            num = xi @ p["H_dy"]
-            den = xi @ H_xi
-            if abs(den) < 1e-12:
-                phi[u] = 0.0
-                sigma2[u] = np.var(p["dy"]) + 1e-8
-                continue
-            phi_i = num / den
-            e_i = p["dy"] - phi_i * xi
-            H_e = p["H_dy"] - phi_i * H_xi
-            sigma2_i = max(e_i @ H_e / p["T_i"], 1e-10)
-            phi[u] = phi_i
-            sigma2[u] = sigma2_i
+    theta_s = best.x
+    theta = theta_s / scale
+    converged = bool(best.success) or (
+        np.linalg.norm(best.jac, np.inf) < 1e-6 * max(1.0, abs(best.fun)))
 
-        A = np.zeros((k_long, k_long))
-        b = np.zeros(k_long)
-        for u in units:
-            p = pre[u]
-            phi_i, s2_i = phi[u], sigma2[u]
-            A += (phi_i**2 / s2_i) * (p["X"].T @ p["H_X"])
-            rhs_inner = p["H_dy"] - phi_i * p["H_ylag"]
-            b += (phi_i / s2_i) * (p["X"].T @ rhs_inner)
-
-        try:
-            theta = -np.linalg.solve(A, b)
-        except np.linalg.LinAlgError:
-            warnings.warn("Matriz A singular na iteração {}. Parando.".format(it))
-            break
-
-        delta = np.max(np.abs(theta - theta_old) / (np.abs(theta_old) + 1e-8))
-        if delta < tol:
-            converged = True
-            break
+    phi, sigma2 = {}, {}
+    A = np.zeros((k_long, k_long))
+    for u in units:
+        p = pre[u]
+        H_xi = p["H_ylag"] - p["H_X"] @ theta
+        phi_i = (H_xi @ p["H_dy"]) / (H_xi @ H_xi)
+        e = p["H_dy"] - phi_i * H_xi
+        s2 = max(e @ e / p["T_i"], 1e-10)
+        phi[u], sigma2[u] = phi_i, s2
+        # Small-sample variance (unit-specific regressors: short run,
+        # intercept and phi_i), used only for the long-run VCOV
+        dof = max(p["T_i"] - p["W_i"].shape[1] - 1, 1)
+        s2_dof = max(e @ e / dof, 1e-10)
+        A += (phi_i**2 / s2_dof) * (p["X"].T @ p["H_X"])
 
     # Coeficientes de curto prazo por unidade após convergência
     sr_individual = []
@@ -135,7 +169,7 @@ def estimate_pmg(
         if sr_matrix.size else np.array([])
     )
 
-    # VCOV de θ: inversa da Hessiana concentrada
+    # VCOV de θ: inversa da matriz de informação concentrada (PSS 1999; xtpmg)
     try:
         vcov_theta = np.linalg.inv(A)
         theta_se = np.sqrt(np.diag(vcov_theta))
@@ -172,7 +206,7 @@ def estimate_pmg(
         short_run_se=sr_se,
         sigma2_individual=sigma2,
         log_likelihood=ll,
-        n_iterations=it + 1,
+        n_iterations=n_iterations,
         converged=converged,
         n_units=N,
         n_obs=n_obs,

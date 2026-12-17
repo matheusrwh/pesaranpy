@@ -113,15 +113,17 @@ $$\widehat{SE}(\hat\theta_{MG}) = \sqrt{\frac{\sum_i(\hat\theta_i - \hat\theta_{
 ```python
 estimate_pmg(
     design: dict,
-    max_iter: int = 100,
+    max_iter: int = 1000,
     tol: float = 1e-6,
     initial_theta: np.ndarray | None = None,
+    n_starts: int = 50,
+    seed: int = 0,
 ) -> PooledMeanGroup
 ```
 
-PMG estimator (Pesaran, Shin & Smith, 1999). Maximizes the concentrated log-likelihood by alternating between closed-form updates of $(\varphi_i, \sigma^2_i)$ and a linear solve for the pooled $\theta$. Initializes from $\hat\theta_{MG}$ if `initial_theta` is not provided.
+PMG estimator (Pesaran, Shin & Smith, 1999). Maximizes the concentrated log-likelihood over the pooled long-run vector $\theta$ with BFGS (analytic gradient), with the long-run regressors rescaled to unit standard deviation. Because this likelihood is often multimodal, the search starts from several points: `initial_theta` (if given), $\hat\theta_{MG}$, zero and `n_starts` random draws (reproducible through `seed`). The solution with the highest likelihood is kept. Starting only from $\hat\theta_{MG}$ can lead to spurious optima, such as speeds of adjustment close to zero with explosive long-run coefficients.
 
-Long-run SE and VCOV are derived from the inverse of the concentrated Hessian $A = \sum_i (\hat\varphi_i^2 / \hat\sigma_i^2)\, X_i^{\prime} M_{W_i} X_i$.
+Long-run SE and VCOV are derived from the inverse of $A = \sum_i (\hat\varphi_i^2 / s_i^2)\, X_i^{\prime} M_{W_i} X_i$, where $s_i^2$ is the residual variance corrected for the unit-specific regressors (short-run terms, intercept and $\varphi_i$). This matches the standard errors reported by Stata's `xtpmg`.
 
 | Field | Description |
 |---|---|
